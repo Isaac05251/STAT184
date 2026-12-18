@@ -1,0 +1,314 @@
+---
+title: "STAT 184 Final Project: Shots on Target and Premier League Points"
+author: "Isaac Culler Student ID: 985288357"
+format:
+  pdf:
+    toc: false
+    number-sections: false
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: setup
+library(dplyr)
+library(ggplot2)
+library(jsonlite)
+library(knitr)
+
+options(width = 78)
+theme_set(theme_minimal(base_size = 10))
+
+# Read data
+fd_raw <- read.csv("data/football_data_uk_E0_2023_24.csv",
+                   stringsAsFactors = FALSE)
+of_raw <- fromJSON("data/openfootball_en1_2023_24.json", flatten = TRUE)
+of_matches <- of_raw$matches
+
+# Standardize the names
+# The two data sets use different team names so give each team one name 
+name_map <- c(
+  "AFC Bournemouth" = "Bournemouth",
+  "Arsenal FC" = "Arsenal",
+  "Aston Villa FC" = "Aston Villa",
+  "Brentford FC" = "Brentford",
+  "Brighton & Hove Albion FC" = "Brighton",
+  "Burnley FC" = "Burnley",
+  "Chelsea FC" = "Chelsea",
+  "Crystal Palace FC" = "Crystal Palace",
+  "Everton FC" = "Everton",
+  "Fulham FC" = "Fulham",
+  "Liverpool FC" = "Liverpool",
+  "Luton Town FC" = "Luton Town",
+  "Manchester City FC" = "Manchester City",
+  "Manchester United FC" = "Manchester United",
+  "Newcastle United FC" = "Newcastle United",
+  "Nottingham Forest FC" = "Nottingham Forest",
+  "Sheffield United FC" = "Sheffield United",
+  "Tottenham Hotspur FC" = "Tottenham",
+  "West Ham United FC" = "West Ham",
+  "Wolverhampton Wanderers FC" = "Wolverhampton Wanderers",
+  "Man City" = "Manchester City",
+  "Man United" = "Manchester United",
+  "Nott'm Forest" = "Nottingham Forest",
+  "Wolves" = "Wolverhampton Wanderers",
+  "Newcastle" = "Newcastle United",
+  "Luton" = "Luton Town"
+)
+std_name <- function(x) {
+  out <- name_map[x]
+  ifelse(is.na(out), x, out)
+}
+
+fd <- fd_raw |>
+  transmute(
+    date = as.Date(Date, format = "%d/%m/%Y"),
+    home = std_name(HomeTeam),
+    away = std_name(AwayTeam),
+    home_goals = as.integer(FTHG),
+    away_goals = as.integer(FTAG),
+    result = FTR,
+    home_shots = as.integer(HS),
+    away_shots = as.integer(AS),
+    home_sot = as.integer(HST),
+    away_sot = as.integer(AST)
+  )
+
+of <- of_matches |>
+  transmute(
+    round = round,
+    date = as.Date(date),
+    home = std_name(team1),
+    away = std_name(team2),
+    of_home_goals = as.integer(sapply(score.ft, `[`, 1)),
+    of_away_goals = as.integer(sapply(score.ft, `[`, 2))
+  )
+
+# Data check
+fd_missing <- sum(!complete.cases(fd))
+of_missing <- sum(!complete.cases(of))
+fd_dups <- fd |> count(date, home, away) |> filter(n > 1)
+of_dups <- of |> count(date, home, away) |> filter(n > 1)
+
+stopifnot(fd_missing == 0, of_missing == 0,
+          nrow(fd_dups) == 0, nrow(of_dups) == 0,
+          all(fd$result %in% c("H", "D", "A")))
+
+# Join datasets
+unmatched_fd <- anti_join(fd, of, by = c("date", "home", "away"))
+unmatched_of <- anti_join(of, fd, by = c("date", "home", "away"))
+stopifnot(nrow(unmatched_fd) == 0, nrow(unmatched_of) == 0)
+
+matches <- fd |>
+  inner_join(of, by = c("date", "home", "away"),
+             relationship = "one-to-one")
+
+stopifnot(nrow(matches) == 380,
+          all(matches$home_goals == matches$of_home_goals),
+          all(matches$away_goals == matches$of_away_goals))
+
+# Aggregate to team season level
+home_side <- matches |>
+  transmute(team = home, gf = home_goals, ga = away_goals,
+            shots = home_shots, sot = home_sot,
+            points = case_when(result == "H" ~ 3L,
+                               result == "D" ~ 1L, TRUE ~ 0L),
+            win = as.integer(result == "H"),
+            draw = as.integer(result == "D"),
+            loss = as.integer(result == "A"))
+away_side <- matches |>
+  transmute(team = away, gf = away_goals, ga = home_goals,
+            shots = away_shots, sot = away_sot,
+            points = case_when(result == "A" ~ 3L,
+                               result == "D" ~ 1L, TRUE ~ 0L),
+            win = as.integer(result == "A"),
+            draw = as.integer(result == "D"),
+            loss = as.integer(result == "H"))
+
+teams <- bind_rows(home_side, away_side) |>
+  group_by(team) |>
+  summarise(matches = n(), wins = sum(win), draws = sum(draw), losses = sum(loss),
+            goals_for = sum(gf), goals_against = sum(ga),
+            goal_diff = sum(gf) - sum(ga),
+            shots = sum(shots), shots_on_target = sum(sot),
+            points = sum(points), .groups = "drop") |>
+  mutate(sot_per_match = shots_on_target / matches,
+         points_per_match = points / matches)
+
+stopifnot(nrow(teams) == 20, all(teams$matches == 38),
+          sum(teams$wins) == sum(teams$losses),
+          sum(teams$goals_for) == sum(teams$goals_against))
+
+# Model
+fit <- lm(points_per_match ~ sot_per_match, data = teams)
+teams <- teams |> mutate(fitted_points = fitted(fit), residual = residuals(fit))
+slope <- unname(coef(fit)[2])
+intercept <- unname(coef(fit)[1])
+r2 <- summary(fit)$r.squared
+rmse <- sqrt(mean(residuals(fit)^2))
+pear <- cor(teams$sot_per_match, teams$points_per_match)
+```
+
+## Question and data
+
+**Scientific question:** Across English Premier League (EPL) teams in the 2023-24 season, were more shots on target per match associated with earning more league points?
+
+Shots on target measure how often a team creates attempts that test the goalkeeper. I expected teams with higher shots-on-target rates to earn more points over a full season. The population is all 20 EPL teams in the 2023-24 season (38 matches each, 380 matches total, August 2023-May 2024).
+
+**Two external datasets:**
+
+- **Football-Data.co.uk EPL 2023/24 match results (E0.csv).** Publisher: Football-Data.co.uk. URL: <https://www.football-data.co.uk/mmz4281/2324/E0.csv>. Accessed 2026-12-17. One row = one match. Key variables: `Date`, `HomeTeam`, `AwayTeam`, full-time goals (`FTHG`, `FTAG`), result (`FTR`), shots (`HS`, `AS`), and shots on target (`HST`, `AST`). This file provides the performance and outcome measures.
+- **OpenFootball English Premier League 2023/24 match list (en.1.json).** Publisher: OpenFootball (GitHub). URL: <https://raw.githubusercontent.com/openfootball/football.json/master/2023-24/en.1.json>. Accessed 2026-12-17. One row = one match. Key variables: `round` (matchday), `date`, `team1`, `team2`, and full-time score (`score.ft`). This file provides an independent match list used to verify and cross-check the match records.
+
+## Variable Meaning
+
+One observation is one match. Joining the files by standardized date, home team, and away team gives 380 matched records; all final scores agree across the two sources. For the team-level analysis, matches are reshaped to one row per team per match and aggregated to 20 team-season observations, with one row representing one team's results in the 2023-24 season.
+
+To compare teams on the same scale, I use:
+
+$$
+\text{Shots on target per match} = \frac{\text{Shots on target}}{\text{Matches played}}, \qquad
+\text{Points per match} = \frac{\text{Points}}{\text{Matches played}}.
+$$
+Points are 3 for a win, 1 for a draw, and 0 for a loss. Each team played 38 matches.
+
+The raw files are saved in `data_sources.csv`.
+
+## Data wrangling and join
+
+I read both files into R, standardized dates to `Date` format, and standardized team names (e.g., Football-Data's "Man City"/"Wolves" and OpenFootball's "Manchester City FC"/"Wolverhampton Wanderers FC" both become "Manchester City"/"Wolverhampton Wanderers"). I kept only the variables needed for the question.
+
+I checked for missing values, duplicate match keys (`date`, `home`, `away`), invalid result codes, and impossible counts. I then joined the two match-level datasets by `date`, `home`, and `away` using a one-to-one inner join. The join is meaningful: it confirms the two independent sources describe the same 380 matches and that their recorded final scores agree.
+
+```{r}
+#| label: tbl-audit
+#| tbl-cap: "Data audit and join checks."
+audit <- data.frame(
+  Check = c("Matches in Football-Data / OpenFootball",
+            "Missing selected values (FD / OF)",
+            "Duplicate match keys (FD / OF)",
+            "Unmatched matches after join (FD / OF)",
+            "Matches after join; score agreement",
+            "Teams after aggregation (38 matches each)",
+            "League-wide wins / losses / draws"),
+  Result = c("380 / 380", paste(fd_missing, "/", of_missing),
+             paste(nrow(fd_dups), "/", nrow(of_dups)),
+             paste(nrow(unmatched_fd), "/", nrow(unmatched_of)),
+             paste0(nrow(matches), "; ", sum(matches$home_goals == matches$of_home_goals &
+                      matches$away_goals == matches$of_away_goals), " agree"),
+             paste0(nrow(teams), " (", sum(teams$matches == 38), " with 38)"),
+             paste(sum(teams$wins), "/", sum(teams$losses), "/", sum(teams$draws)))
+)
+kable(audit, booktabs = TRUE)
+```
+
+After the join, I reshaped matches to one row per team per match (home and away rows) and aggregated to team-season totals: matches, wins, draws, losses, goals, shots, shots on target, and points (3 for a win, 1 for a draw, 0 for a loss). The analysis unit is one team in the 2023-24 EPL season (20 observations). League totals balance (wins = losses; goals for = goals against), so no records were excluded.
+
+## EDA
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Summary of the two analysis variables (20 teams)."
+summary_table <- data.frame(
+  Variable = c("Shots on target per match", "Points per match"),
+  Minimum = c(min(teams$sot_per_match), min(teams$points_per_match)),
+  Median = c(median(teams$sot_per_match), median(teams$points_per_match)),
+  Mean = c(mean(teams$sot_per_match), mean(teams$points_per_match)),
+  Maximum = c(max(teams$sot_per_match), max(teams$points_per_match))
+)
+kable(summary_table, digits = 2, booktabs = TRUE)
+```
+
+Shots on target per match range from `r sprintf("%.2f", min(teams$sot_per_match))` (Sheffield United) to `r sprintf("%.2f", max(teams$sot_per_match))` (Manchester City), and points per match range from `r sprintf("%.2f", min(teams$points_per_match))` to `r sprintf("%.2f", max(teams$points_per_match))`.
+
+```{r}
+#| label: fig-scatter
+#| fig-cap: "Shots on target per match vs. points per match. Each point is one EPL team (2023-24). The orange line is the fitted linear model."
+#| fig-height: 3.2
+#| fig-width: 6.8
+label_teams <- teams |>
+  filter(team %in% c("Manchester City", "Arsenal", "Sheffield United", "Liverpool")) |>
+  mutate(vjust_lab = ifelse(team == "Sheffield United", 1.6, -0.9))
+
+ggplot(teams, aes(sot_per_match, points_per_match)) +
+  geom_point(colour = "#287C8E", size = 2.2, alpha = 0.85) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE,
+              colour = "#C77032", linewidth = 0.8) +
+  geom_text(data = label_teams, aes(label = team, vjust = vjust_lab),
+            size = 2.6, show.legend = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0.10, 0.18))) +
+  scale_x_continuous(expand = expansion(mult = c(0.08, 0.08))) +
+  labs(x = "Shots on target per match", y = "Points per match") +
+  theme(panel.grid.minor = element_blank())
+```
+
+The scatterplot shows a clear upward pattern: teams that tested the goalkeeper more often generally earned more points. The relationship is roughly linear over the observed range, with some spread around the trend.
+
+\newpage
+## Modeling
+
+I used a simple linear regression with points per match as the outcome and shots on target per match as the predictor. This model is appropriate as a descriptive summary because both variables are quantitative, the scatterplot is approximately linear, and we only need an interpretable average association (not a causal claim).
+
+```{r}
+#| label: tbl-model
+#| tbl-cap: "Linear model summary."
+model_metrics <- data.frame(
+  Measure = c("Teams (n)", "Intercept", "Slope (per 1 SOT/match)",
+              "Pearson correlation", "R-squared", "RMSE (points/match)"),
+  Value = c(nrow(teams), intercept, slope, pear, r2, rmse)
+)
+kable(model_metrics, digits = 3, booktabs = TRUE)
+```
+
+The fitted equation is: 
+$$
+\widehat{\text{Points per match}} = -0.75 + 0.43(\text{Shots on target per match})
+$$
+Each additional shot on target per match is associated with about `r sprintf("%.2f", slope)` more points per match (about `r sprintf("%.1f", slope * 38)` points over a 38-match season). The intercept corresponds to 0 SOT/match, outside the observed range, so it is not interpreted practically.
+
+
+
+\newpage
+```{r}
+#| label: fig-resid
+#| fig-cap: "Residual plot for the linear model."
+#| fig-height: 2.0
+#| fig-width: 5.5
+ggplot(teams, aes(fitted_points, residual)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey45") +
+  geom_point(colour = "#287C8E", size = 2, alpha = 0.85) +
+  scale_y_continuous(expand = expansion(mult = c(0.12, 0.12))) +
+  labs(x = "Fitted points per match", y = "Residual") +
+  theme(panel.grid.minor = element_blank())
+```
+
+The residuals show no strong curved pattern, though with only 20 teams the check is limited. The largest residuals indicate teams that over/under-performed relative to their shot-on-target rate:
+
+```{r}
+#| label: tbl-resid
+#| tbl-cap: "Largest residuals (observed minus fitted points per match)."
+largest_residuals <- teams |>
+  arrange(desc(abs(residual))) |>
+  slice_head(n = 3) |>
+  transmute(Team = team, `SOT/match` = sot_per_match, `Pts/match` = points_per_match,
+            Fitted = fitted_points, Residual = residual)
+kable(largest_residuals, digits = 2, booktabs = TRUE)
+```
+
+## Conclusion
+
+Teams that produced more shots on target per match tended to earn more league points in the 2023-24 EPL season. The association is positive and strong in this season (r = `r sprintf("%.2f", pear)`, R^2 = `r sprintf("%.2f", r2)`), and the model explains a large share of between-team variation. However, it does not explain everything: for example, Arsenal earned more points than the line predicts, showing that finishing quality, defense, opponent strength, and game management also matter.
+
+**Limitations:** This is one season (n = 20 teams), so the pattern may differ in other seasons. The analysis is observational and team-level; it cannot show that increasing shots on target causes more points. Points are bounded and come from wins/draws/losses, so a linear model is only a local summary. Some important omitted factors such as shot quality, defensive strength, injuries, and schedule strength all influence how many points a team earns and may help explain why teams with similar shots on target rates finish with different point totals.
+
+## Reproducibility
+
+R code provided in the separate file was double checked and ran without any error. Hence the reader can simply copy
+and paste the code and run it in their local environment.
+
+## References
+
+- Football-Data.co.uk. (2024). *English Premier League 2023/24 results (E0.csv)*. <https://www.football-data.co.uk/mmz4281/2324/E0.csv> (accessed 2026-12-17).
+- OpenFootball. (2024). *England 2023/24 Premier League (en.1.json)*. <https://github.com/openfootball/football.json> (accessed 2026-12-17).
